@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: muse2api
+    runtime: python
+    plan: free
+    buildCommand: python -m pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --workers 1
+    healthCheckPath: /readyz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.5"
+      - key: ENGINE_BACKEND
+        value: protocol
+      - key: ENGINE_CONCURRENCY
+        value: "2"
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: MUSE_PROXY_KEY
+        generateValue: true

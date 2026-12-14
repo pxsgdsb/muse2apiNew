@@ -114,7 +114,7 @@ def create_key(
     th = hash_token(token)
     prefix = token_prefix_of(token)
     with get_db() as conn:
-        cur = conn.execute(
+        conn.execute(
             """
             INSERT INTO api_keys(
                 name, token_hash, token_prefix, kind, enabled,
@@ -135,8 +135,7 @@ def create_key(
                 expires_at,
             ),
         )
-        kid = int(cur.lastrowid)
-        row = conn.execute("SELECT * FROM api_keys WHERE id=?", (kid,)).fetchone()
+        row = conn.execute("SELECT * FROM api_keys WHERE token_hash=?", (th,)).fetchone()
     return row_to_public(row, include_secret=token)
 
 

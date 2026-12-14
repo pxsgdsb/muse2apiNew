@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 
 from app import __version__
 from app.config import get_settings
-from app.db import db_path
+from app.db import db_path, get_db, uses_postgres
 
 router = APIRouter(tags=["health"])
 
@@ -14,12 +14,11 @@ router = APIRouter(tags=["health"])
 @router.get("/healthz")
 def healthz() -> dict:
     settings = get_settings()
-    path = db_path()
     return {
         "ok": True,
         "service": "muse-proxy",
         "version": __version__,
-        "db": str(path.name),
+        "db": "postgresql" if uses_postgres() else db_path().name,
         "engine_backend": str(getattr(settings, "engine_backend", "local") or "local").strip().lower(),
         "upstream": "",  # P5: always empty
         "outbound_keys_configured": bool(settings.outbound_keys()),
@@ -28,7 +27,15 @@ def healthz() -> dict:
 
 
 @router.get("/readyz")
-def readyz() -> dict:
-    path = db_path()
-    ready = path.exists()
+def readyz(response: Response) -> dict:
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key='schema_version'"
+            ).fetchone()
+        ready = row is not None
+    except Exception:
+        ready = False
+    if not ready:
+        response.status_code = 503
     return {"ok": ready, "db_exists": ready}

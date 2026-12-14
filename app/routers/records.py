@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -234,8 +235,8 @@ async def list_records(
     offset = (page - 1) * page_size
     with get_db() as conn:
         total = conn.execute(
-            f"SELECT COUNT(*) FROM call_logs WHERE {clause}", args
-        ).fetchone()[0]
+            f"SELECT COUNT(*) AS total FROM call_logs WHERE {clause}", args
+        ).fetchone()["total"]
         rows = conn.execute(
             f"""
             SELECT * FROM call_logs
@@ -297,13 +298,14 @@ async def delete_records(body: DeleteBody, request: Request):
             )
         elif body.mode == "before_days":
             days = int(body.days or 30)
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
             cur = conn.execute(
                 f"""
                 DELETE FROM call_logs
-                WHERE created_at < datetime('now', ?)
+                WHERE created_at < ?
                 {skip}{extra}
                 """,
-                (f"-{days} days", *extra_args),
+                (cutoff, *extra_args),
             )
         elif body.mode == "ids":
             ids = [int(x) for x in (body.ids or []) if int(x) > 0]

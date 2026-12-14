@@ -23,7 +23,10 @@ class Settings(BaseSettings):
 
     host: str = "0.0.0.0"
     port: int = 8090
-    public_base: str = "http://127.0.0.1:8090"
+    public_base: str = Field(
+        default="http://127.0.0.1:8090",
+        validation_alias=AliasChoices("public_base", "PUBLIC_BASE", "RENDER_EXTERNAL_URL"),
+    )
     tz: str = "Asia/Shanghai"
 
     database_url: str = "sqlite:///./data/muse-proxy.db"
@@ -238,7 +241,7 @@ def _base_settings() -> Settings:
 
 
 def get_settings() -> Settings:
-    """Env defaults + SQLite app_settings overrides (M8)."""
+    """Env defaults + database app_settings overrides (M8)."""
     base = _base_settings()
     try:
         from app.runtime_settings import load_overrides

@@ -10,11 +10,13 @@ from starlette.middleware.sessions import SessionMiddleware
 from app import __version__
 from app.config import STATIC_DIR, get_settings
 from app.db import init_db
+from app.muse_engine.tasks import import_legacy_tasks
 from app.routers import accounts, admin_auth, cards, generate, health, overview, r2, records, refills, subs, v1
 from app.routers import settings as settings_router
 
-settings = get_settings()
 init_db()
+import_legacy_tasks()
+settings = get_settings()
 
 # clear persisted dual-run UPSTREAM overrides (P5)
 try:
@@ -35,7 +37,7 @@ app.add_middleware(
     secret_key=settings.session_secret,
     session_cookie="muse_proxy_session",
     same_site="lax",
-    https_only=False,
+    https_only=settings.public_base.startswith("https://"),
     max_age=60 * 60 * 24 * 7,
 )
 

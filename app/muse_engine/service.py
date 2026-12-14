@@ -9,7 +9,8 @@ import logging
 import threading
 import time
 import uuid
-from typing import Any, AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, AsyncIterator, Callable, Iterator, TypeVar
 
 from app.muse_engine.config import EngineConfig, load_engine_config
 from app.muse_engine.engine import (
@@ -77,8 +78,9 @@ _engine: Any = None
 _protocol_engine: Any = None
 _cfg: EngineConfig | None = None
 _lock = threading.Lock()
-_gen_sem: asyncio.Semaphore | None = None
+_generation_executor: ThreadPoolExecutor | None = None
 _sticky_id: str | None = None
+_GenerationResult = TypeVar("_GenerationResult")
 
 EMPTY_POOL_MSG = (
     "号池无可用账号（需 enabled + hatch_sess）。"
@@ -124,13 +126,21 @@ def get_engine() -> Any:
         return _engine
 
 
-def _gen_semaphore() -> asyncio.Semaphore:
-    global _gen_sem
-    limit = max(1, int(engine_config().max_concurrency))
-    if _gen_sem is None or getattr(_gen_sem, "_muse_limit", None) != limit:
-        _gen_sem = asyncio.Semaphore(limit)
-        _gen_sem._muse_limit = limit  # type: ignore[attr-defined]
-    return _gen_sem
+def _generation_pool() -> ThreadPoolExecutor:
+    global _generation_executor
+    with _lock:
+        if _generation_executor is None:
+            _generation_executor = ThreadPoolExecutor(
+                max_workers=engine_config().max_concurrency,
+                thread_name_prefix="muse-generation",
+            )
+        return _generation_executor
+
+
+async def run_generation_in_thread(
+    work: Callable[..., _GenerationResult], /, *args: Any, **kwargs: Any
+) -> _GenerationResult:
+    return await asyncio.wrap_future(_generation_pool().submit(work, *args, **kwargs))
 
 
 def _account_proxy(acc: dict[str, Any]) -> dict | None:
@@ -395,56 +405,47 @@ async def chat_completions(body: dict[str, Any]) -> Any:
     except (TypeError, ValueError):
         timeout_i = None
 
-    sem = _gen_semaphore()
-    await sem.acquire()
-
     if not stream:
-        try:
-            text_parts: list[str] = []
+        def _run() -> str:
+            return "".join(_sync_chat_stream(prompt, timeout=timeout_i, timing=timing))
 
-            def _run() -> str:
-                out = ""
-                for d in _sync_chat_stream(prompt, timeout=timeout_i, timing=timing):
-                    out += d
-                return out
-
-            text = await asyncio.to_thread(_run)
-            return {
-                "id": "chatcmpl-" + uuid.uuid4().hex[:12],
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "total_tokens": 0,
-                },
-                "muse_timing": timing,
-            }
-        finally:
-            sem.release()
+        text = await run_generation_in_thread(_run)
+        return {
+            "id": "chatcmpl-" + uuid.uuid4().hex[:12],
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+            "muse_timing": timing,
+        }
 
     queue: asyncio.Queue[str | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()
+    stopped = threading.Event()
 
     def _producer() -> None:
         try:
             for d in _sync_chat_stream(prompt, timeout=timeout_i, timing=timing):
-                asyncio.run_coroutine_threadsafe(queue.put(d), loop).result()
-            asyncio.run_coroutine_threadsafe(queue.put(None), loop).result()
+                if stopped.is_set():
+                    return
+                loop.call_soon_threadsafe(queue.put_nowait, d)
+            loop.call_soon_threadsafe(queue.put_nowait, None)
         except Exception as exc:  # noqa: BLE001
-            asyncio.run_coroutine_threadsafe(
-                queue.put(f"__ERROR__:{exc}"), loop
-            ).result()
+            if not stopped.is_set() and not loop.is_closed():
+                loop.call_soon_threadsafe(queue.put_nowait, f"__ERROR__:{exc}")
 
-    threading.Thread(target=_producer, daemon=True).start()
+    producer = _generation_pool().submit(_producer)
 
     async def event_gen() -> AsyncIterator[bytes]:
         cid = "chatcmpl-" + uuid.uuid4().hex[:12]
@@ -491,7 +492,8 @@ async def chat_completions(body: dict[str, Any]) -> Any:
                 }
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
         finally:
-            sem.release()
+            stopped.set()
+            producer.cancel()
 
     return StreamingResponse(
         event_gen(),
@@ -1121,7 +1123,7 @@ def queue_image_task(
 
             finish_task_log(tid, status=502, error=str(exc))
 
-    threading.Thread(target=worker, daemon=True).start()
+    _generation_pool().submit(worker)
     return JSONResponse(
         status_code=202,
         content={
@@ -1194,7 +1196,7 @@ def queue_video_task(
 
             finish_task_log(tid, status=502, error=str(exc))
 
-    threading.Thread(target=worker, daemon=True).start()
+    _generation_pool().submit(worker)
     return {
         "id": tid,
         "task_id": tid,

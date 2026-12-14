@@ -67,6 +67,31 @@ uvicorn app.main:app --host 0.0.0.0 --port 8090
 - 管理台：<http://127.0.0.1:8090/login.html>
 - 默认账号：`admin`，密码为 `.env` 中的 `ADMIN_PASSWORD`
 
+## 在 Render Free 上使用 Supabase
+
+在 Supabase 项目中打开 **Connect → Session pooler**，用面板给出的主机名和项目标识填入 `DATABASE_URL`。使用数据库密码，并对密码部分进行 URL 编码。连接串格式如下。
+
+```text
+postgresql://postgres.PROJECT_REF:ENCODED_DB_PASSWORD@POOLER_HOST:5432/postgres?sslmode=require
+```
+
+首次启动会在 `muse2api` schema 中创建表，请保持该 schema 在 Supabase Data API 的暴露列表之外。账号、管理台设置、API Key 记录、调用日志和异步生成任务状态会保存在 PostgreSQL 中。已有 SQLite 数据需要另行迁移。进行中的任务遇到重启会显示为已中断，可以重新提交。
+
+把包含 `render.yaml` 的版本推送到自己的 GitHub 仓库，在 Render 选 **New → Blueprint**。创建时填写 `DATABASE_URL` 和 `ADMIN_PASSWORD`；Render 会生成 `SESSION_SECRET` 和 `MUSE_PROXY_KEY`。手动配置已有服务时，在环境变量中一并填入这两个随机密钥，并在之后的部署中保留 `SESSION_SECRET`，以便读取已保存的加密凭据和识别已有 API Key。
+
+| Render 手动配置 | 值 |
+|---|---|
+| Runtime / Instance | Python / Free |
+| `PYTHON_VERSION` | `3.13.5` |
+| Build Command | `python -m pip install -r requirements.txt` |
+| Start Command | `uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --workers 1` |
+| Health Check Path | `/readyz` |
+| `ENGINE_BACKEND` / `ENGINE_CONCURRENCY` | `protocol` / `2` |
+
+`PORT` 由 Render 提供。公网地址默认取 `RENDER_EXTERNAL_URL`，有自定义域名时可设置 `PUBLIC_BASE`。部署后打开 `/login.html`，用 `admin` 与 `ADMIN_PASSWORD` 登录。调用 `/v1` 时用 `MUSE_PROXY_KEY`，或使用管理台创建的 Key。
+
+对话、生图和视频共享两个生成执行位。同一账号的图片和视频任务仍然串行，两个任务能否同时生成取决于号池和上游。媒体文件仍写入 `data/media/`，Render Free 重启后文件会丢失，生成后请及时保存成品。
+
 ## 管理台
 
 登录后从左侧进入。生成类页面和记录页分开：对话不会出现在生图、生视频的记录里。
@@ -199,7 +224,7 @@ curl -b cj -X POST http://127.0.0.1:8090/api/cards/import \
 | `SIGNUP_TLS_IMPERSONATE` | `chrome` | 浏览器 TLS 指纹；`off` 则退回普通 HTTP 客户端 |
 | `SIGNUP_AUTO_PASSWORD` | `true` | 激活后自动设密 |
 | `SIGNUP_MAIL_WAIT_SEC` | `90` | 等待验证码或恢复码的最长时间 |
-| `MAX_CONCURRENCY` | `8` | 对外生成并发上限 |
+| `ENGINE_CONCURRENCY` | `2` | 当前进程的对话、生图、视频总生成并发上限，调整后重启服务 |
 | `REWRITE_MEDIA_URLS` | `true` | 把媒体地址改写到本网关 |
 | `MEDIA_AUTH_REQUIRED` | `true` | 媒体下载是否要求 Key |
 | `CONSOLE_GENERATE_ENABLED` | `true` | 是否允许管理台试调 |

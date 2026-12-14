@@ -1,22 +1,57 @@
-"""SQLite helpers for muse-proxy."""
+"""SQLite and PostgreSQL helpers for muse-proxy."""
 
 from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 from urllib.parse import urlparse
 
-from app.config import get_settings
+from psycopg import Connection
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
-def _settings_for_path():
-    """Avoid circular import when get_settings merges app_settings."""
-    try:
-        from app.config import _base_settings
-        return _base_settings()
-    except Exception:
-        return get_settings()
+from app.config import _base_settings
+
+_POSTGRES_SCHEMES = ("postgresql://", "postgres://")
+_POSTGRES_NOW = "to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+
+def uses_postgres() -> bool:
+    return _base_settings().database_url.strip().startswith(_POSTGRES_SCHEMES)
+
+
+def _configure_postgres(conn: Connection) -> None:
+    with conn.transaction():
+        conn.execute("SET search_path TO muse2api")
+
+
+@lru_cache(maxsize=1)
+def _postgres_pool(database_url: str) -> ConnectionPool:
+    return ConnectionPool(
+        database_url,
+        min_size=1,
+        max_size=4,
+        timeout=10,
+        kwargs={"connect_timeout": 5, "row_factory": dict_row, "prepare_threshold": None},
+        configure=_configure_postgres,
+        check=ConnectionPool.check_connection,
+        open=True,
+    )
+
+
+class _PostgresConnection:
+    def __init__(self, conn: Connection) -> None:
+        self._conn = conn
+
+    def execute(self, query: str, params=()):
+        query = query.replace("datetime('now')", _POSTGRES_NOW)
+        query = query.replace("ifnull(", "COALESCE(").replace(" LIKE ", " ILIKE ")
+        if params:
+            query = query.replace("%", "%%").replace("?", "%s")
+        return self._conn.execute(query, params or None)
 
 # No card columns anywhere.
 SCHEMA_SQL = """
@@ -28,7 +63,7 @@ CREATE TABLE IF NOT EXISTS meta (
 
 CREATE TABLE IF NOT EXISTS admin_sessions (
     sid TEXT PRIMARY KEY,
-    user TEXT NOT NULL,
+    "user" TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     expires_at TEXT NOT NULL
 );
@@ -295,6 +330,18 @@ CREATE TABLE IF NOT EXISTS invite_codes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_invite_codes_status ON invite_codes(status, uses_remaining);
+
+CREATE TABLE IF NOT EXISTS engine_tasks (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_engine_tasks_created ON engine_tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_engine_tasks_active ON engine_tasks(run_id, kind, status);
 """
 
 _CALL_LOG_EXTRA = [
@@ -328,8 +375,10 @@ def _sqlite_path(database_url: str) -> Path:
 
 
 def db_path() -> Path:
-    settings = _settings_for_path()
-    path = _sqlite_path(settings.database_url)
+    database_url = _base_settings().database_url.strip()
+    if "://" in database_url and not database_url.startswith("sqlite://"):
+        raise ValueError("Expected a SQLite path or sqlite:// DATABASE_URL")
+    path = _sqlite_path(database_url)
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -344,9 +393,17 @@ def connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def get_db() -> Iterator[sqlite3.Connection]:
+def get_db(*, write_lock: bool = False) -> Iterator[sqlite3.Connection | _PostgresConnection]:
+    if uses_postgres():
+        pool = _postgres_pool(_base_settings().database_url.strip())
+        with pool.connection() as conn:
+            yield _PostgresConnection(conn)
+        return
+
     conn = connect()
     try:
+        if write_lock:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:
@@ -356,54 +413,56 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def _migrate_call_logs(conn: sqlite3.Connection) -> None:
-    cols = {
-        r[1]
-        for r in conn.execute("PRAGMA table_info(call_logs)").fetchall()
-    }
-    for name, decl in _CALL_LOG_EXTRA:
-        if name not in cols:
-            conn.execute(f"ALTER TABLE call_logs ADD COLUMN {name} {decl}")
+def _add_columns(
+    conn: sqlite3.Connection | _PostgresConnection,
+    table: str,
+    columns: list[tuple[str, str]],
+) -> None:
+    if isinstance(conn, _PostgresConnection):
+        rows = conn.execute(
+            "SELECT column_name AS name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ?",
+            (table,),
+        ).fetchall()
+    else:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    existing = {row["name"] for row in rows}
+    for name, declaration in columns:
+        if name not in existing:
+            if isinstance(conn, _PostgresConnection):
+                declaration = declaration.replace("INTEGER", "BIGINT")
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
-def _migrate_pool_sched(conn: sqlite3.Connection) -> None:
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(pool_accounts)").fetchall()}
-    for name, ddl in (
-        ("cooldown_until", "INTEGER"),
-        ("daily_used", "INTEGER NOT NULL DEFAULT 0"),
-        ("daily_reset_on", "TEXT"),
-        ("e408_streak", "INTEGER NOT NULL DEFAULT 0"),
-        ("assigned", "INTEGER"),
-    ):
-        if name not in cols:
-            conn.execute(f"ALTER TABLE pool_accounts ADD COLUMN {name} {ddl}")
-
-
-def _migrate_cards(conn: sqlite3.Connection) -> None:
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(cards)").fetchall()}
-    if "fail_count" not in cols:
-        conn.execute("ALTER TABLE cards ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0")
-
-
-def _migrate_signup_items(conn: sqlite3.Connection) -> None:
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(signup_items)").fetchall()}
-    if "card_id" not in cols:
-        conn.execute("ALTER TABLE signup_items ADD COLUMN card_id TEXT")
-
-
-def init_db() -> Path:
-    path = db_path()
+def init_db() -> Path | None:
+    path = None if uses_postgres() else db_path()
     with get_db() as conn:
-        conn.executescript(SCHEMA_SQL)
-        _migrate_call_logs(conn)
-        _migrate_signup_items(conn)
-        _migrate_cards(conn)
-        _migrate_pool_sched(conn)
+        if isinstance(conn, _PostgresConnection):
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('muse2api.schema'))")
+            conn.execute("CREATE SCHEMA IF NOT EXISTS muse2api")
+            schema_sql = SCHEMA_SQL.replace(
+                "INTEGER PRIMARY KEY AUTOINCREMENT",
+                "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+            ).replace("INTEGER", "BIGINT")
+            for statement in schema_sql.strip().rstrip(";").split(";"):
+                conn.execute(statement)
+        else:
+            conn.executescript(SCHEMA_SQL)
+        _add_columns(conn, "call_logs", _CALL_LOG_EXTRA)
+        _add_columns(conn, "signup_items", [("card_id", "TEXT")])
+        _add_columns(conn, "cards", [("fail_count", "INTEGER NOT NULL DEFAULT 0")])
+        _add_columns(conn, "pool_accounts", [
+            ("cooldown_until", "INTEGER"),
+            ("daily_used", "INTEGER NOT NULL DEFAULT 0"),
+            ("daily_reset_on", "TEXT"),
+            ("e408_streak", "INTEGER NOT NULL DEFAULT 0"),
+            ("assigned", "INTEGER"),
+        ])
         conn.execute(
             "INSERT INTO meta(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
             "updated_at=datetime('now')",
-            ("schema_version", "11"),
+            ("schema_version", "12"),
         )
         conn.execute(
             "INSERT INTO meta(key, value) VALUES(?, ?) "

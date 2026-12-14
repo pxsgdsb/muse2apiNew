@@ -167,6 +167,7 @@ async def images_generations(
         prepare_reference_images,
         queue_image_task,
         run_generation,
+        run_generation_in_thread,
     )
 
     body = await request.json()
@@ -213,7 +214,7 @@ async def images_generations(
                 prompt_preview=prompt[:160],
             )
             return resp
-        res, _acc = await asyncio.to_thread(
+        res, _acc = await run_generation_in_thread(
             run_generation,
             api_prompt,
             "image",
@@ -282,6 +283,7 @@ async def images_edits(
         prepare_reference_images,
         queue_image_task,
         run_generation,
+        run_generation_in_thread,
     )
 
     t0 = time.time()
@@ -374,7 +376,7 @@ async def images_edits(
                 prompt_preview=prompt[:160],
             )
             return resp
-        res, _acc = await asyncio.to_thread(
+        res, _acc = await run_generation_in_thread(
             run_generation,
             api_prompt,
             "image",

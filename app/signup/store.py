@@ -7,7 +7,7 @@ import time
 import uuid
 from typing import Any
 
-from app.db import get_db
+from app.db import get_db, uses_postgres
 from app.signup.crypto import decrypt_dict, encrypt_dict
 from app.signup.import_parse import MailCreds, mask_email
 from app.signup.fingerprint import fingerprint_label_zh
@@ -419,11 +419,14 @@ def delete_items(ids: list[str]) -> int:
 
 
 def add_log(item_id: str | None, level: str, message: str) -> int:
+    query = "INSERT INTO signup_task_logs(item_id, level, message, created_at) VALUES(?,?,?,?)"
+    postgres = uses_postgres()
+    if postgres:
+        query += " RETURNING id"
     with get_db() as conn:
-        cur = conn.execute(
-            "INSERT INTO signup_task_logs(item_id, level, message, created_at) VALUES(?,?,?,?)",
-            (item_id, level, message, _now()),
-        )
+        cur = conn.execute(query, (item_id, level, message, _now()))
+        if postgres:
+            return int(cur.fetchone()["id"])
         return int(cur.lastrowid)
 
 

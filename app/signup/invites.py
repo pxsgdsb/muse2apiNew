@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from app.db import connect, get_db
+from app.db import get_db, uses_postgres
 
 
 def _now() -> str:
@@ -104,11 +104,17 @@ def remember(payload: Any, *, owner_email: str = "", owner_ref: str = "") -> str
                 owner_email=CASE WHEN excluded.owner_email!='' THEN excluded.owner_email ELSE invite_codes.owner_email END,
                 owner_ref=CASE WHEN excluded.owner_ref!='' THEN excluded.owner_ref ELSE invite_codes.owner_ref END,
                 max_uses=excluded.max_uses,
-                use_count=MAX(invite_codes.use_count, excluded.use_count),
-                uses_remaining=MIN(invite_codes.uses_remaining, excluded.uses_remaining),
+                use_count=CASE
+                    WHEN invite_codes.use_count > excluded.use_count THEN invite_codes.use_count
+                    ELSE excluded.use_count
+                END,
+                uses_remaining=CASE
+                    WHEN invite_codes.uses_remaining < excluded.uses_remaining THEN invite_codes.uses_remaining
+                    ELSE excluded.uses_remaining
+                END,
                 status=CASE
                     WHEN invite_codes.status='invalid' THEN 'invalid'
-                    WHEN MIN(invite_codes.uses_remaining, excluded.uses_remaining)<=0 THEN 'exhausted'
+                    WHEN invite_codes.uses_remaining<=0 OR excluded.uses_remaining<=0 THEN 'exhausted'
                     ELSE 'active'
                 END,
                 updated_at=excluded.updated_at
@@ -144,22 +150,18 @@ def slots(exclude_email: str = "") -> int:
 def claim(exclude_email: str = "") -> str | None:
     """Reserve one use. Caller must release() if the redeem never reached Muse."""
     email = (exclude_email or "").strip()
-    conn = connect()
-    try:
-        conn.isolation_level = None
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT code FROM invite_codes
-            WHERE status='active' AND uses_remaining>0
-              AND lower(owner_email)!=lower(?)
-            ORDER BY uses_remaining DESC, updated_at ASC
-            LIMIT 1
-            """,
-            (email,),
-        ).fetchone()
+    query = """
+        SELECT code FROM invite_codes
+        WHERE status='active' AND uses_remaining>0
+          AND lower(owner_email)!=lower(?)
+        ORDER BY uses_remaining DESC, updated_at ASC
+        LIMIT 1
+    """
+    if uses_postgres():
+        query += " FOR UPDATE"
+    with get_db(write_lock=True) as conn:
+        row = conn.execute(query, (email,)).fetchone()
         if not row:
-            conn.execute("COMMIT")
             return None
         code = str(row["code"])
         conn.execute(
@@ -173,16 +175,7 @@ def claim(exclude_email: str = "") -> str | None:
             """,
             (_now(), code),
         )
-        conn.execute("COMMIT")
         return code
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
-    finally:
-        conn.close()
 
 
 def release(code: str) -> None:
